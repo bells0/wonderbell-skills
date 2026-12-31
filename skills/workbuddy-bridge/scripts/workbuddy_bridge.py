@@ -1165,6 +1165,200 @@ def parse_cli_json_output(stdout_text: str) -> dict[str, Any]:
     return {}
 
 
+def normalize_path_key(path_str: str) -> str:
+    norm = (path_str or "").replace("\\", "/").strip().rstrip("/")
+    return norm.lower() if os.name == "nt" else norm
+
+
+def register_desktop_session(
+    root: Path,
+    session_id: str,
+    cwd: str | None = None,
+    title: str | None = None,
+    model: str | None = None,
+    mode: str = "read-only",
+    space_query: str | None = None,
+    status: str = "completed",
+) -> dict[str, Any]:
+    """Register or refresh a session in WorkBuddy Desktop's SQLite DB (`workbuddy.db`) so it appears in the sidebar."""
+    db_path = root / "workbuddy.db"
+    if not db_path.is_file():
+        return {"registered": False, "reason": f"workbuddy.db not found at {db_path}"}
+    if not session_id:
+        return {"registered": False, "reason": "missing session_id"}
+
+    now_ms = int(time.time() * 1000)
+    cwd_clean = (cwd or "").strip()
+    cwd_slash = cwd_clean.replace("\\", "/") if cwd_clean else ""
+    cwd_native = os.path.normpath(cwd_clean) if cwd_clean else ""
+
+    perm_map = {
+        "full": "fullAccess",
+        "edit": "acceptEdits",
+        "read-only": "plan",
+        "text-only": "plan",
+    }
+    perm_mode = perm_map.get(mode, "plan")
+
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(str(db_path), timeout=10.0)
+        con.row_factory = sqlite3.Row
+        cur = con.cursor()
+
+        session_cols = {row["name"] for row in cur.execute("PRAGMA table_info(sessions)")}
+        if "id" not in session_cols:
+            return {"registered": False, "reason": "sessions table missing in workbuddy.db"}
+
+        ws_cols = {row["name"] for row in cur.execute("PRAGMA table_info(workspaces)")}
+        if cwd_native and "path" in ws_cols:
+            if "last_opened_at" in ws_cols:
+                cur.execute(
+                    "INSERT INTO workspaces (path, last_opened_at) VALUES (?, ?) "
+                    "ON CONFLICT(path) DO UPDATE SET last_opened_at = excluded.last_opened_at",
+                    (cwd_native, now_ms),
+                )
+            else:
+                cur.execute("INSERT OR IGNORE INTO workspaces (path) VALUES (?)", (cwd_native,))
+
+        existing = cur.execute("SELECT id, title FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if existing:
+            updates: dict[str, Any] = {}
+            if "updated_at" in session_cols:
+                updates["updated_at"] = now_ms
+            if "last_activity_at" in session_cols:
+                updates["last_activity_at"] = now_ms
+            if "status" in session_cols and status:
+                updates["status"] = status
+            if "unread" in session_cols:
+                updates["unread"] = 1
+            if "deleted_at" in session_cols:
+                updates["deleted_at"] = None
+            if title and "title" in session_cols:
+                updates["title"] = compact_one_line(title, 80)
+            if model and "model" in session_cols:
+                updates["model"] = model
+            if updates:
+                set_clause = ", ".join(f"{k} = ?" for k in updates)
+                cur.execute(f"UPDATE sessions SET {set_clause} WHERE id = ?", (*updates.values(), session_id))
+            con.commit()
+            return {
+                "registered": True,
+                "action": "updated",
+                "session_id": session_id,
+                "title": updates.get("title") or existing["title"] or "",
+            }
+
+        # Resolve active user_id from existing Desktop sessions or spaces
+        user_id = ""
+        if "user_id" in session_cols:
+            order_col = "updated_at" if "updated_at" in session_cols else "created_at"
+            where_del = "deleted_at IS NULL AND " if "deleted_at" in session_cols else ""
+            urow = cur.execute(
+                f"SELECT user_id FROM sessions WHERE {where_del}user_id IS NOT NULL AND user_id != '' "
+                f"ORDER BY {order_col} DESC LIMIT 1"
+            ).fetchone()
+            if urow:
+                user_id = str(urow["user_id"])
+        if not user_id:
+            try:
+                srow = cur.execute(
+                    "SELECT user_id FROM spaces WHERE user_id IS NOT NULL AND user_id != '' ORDER BY updated_at DESC LIMIT 1"
+                ).fetchone()
+                if srow:
+                    user_id = str(srow["user_id"])
+            except sqlite3.Error:
+                pass
+        if not user_id:
+            return {"registered": False, "reason": "unable to infer user_id from workbuddy.db"}
+
+        # Match WorkBuddy Space by explicit --space query or cwd path
+        matched_space_id: str | None = None
+        matched_space_name = ""
+        try:
+            space_cols = {row["name"] for row in cur.execute("PRAGMA table_info(spaces)")}
+            if {"id", "name"}.issubset(space_cols):
+                select_s = [c for c in ("id", "name", "primary_folder_path", "folder_path", "user_id", "status") if c in space_cols]
+                srows = [dict(r) for r in cur.execute(f"SELECT {', '.join(select_s)} FROM spaces")]
+                cwd_key = normalize_path_key(cwd_slash)
+                if space_query:
+                    sq = space_query.strip().lower()
+                    for sr in srows:
+                        if sq in str(sr.get("name") or "").lower() or sq == str(sr.get("id") or "").lower():
+                            matched_space_id = str(sr["id"])
+                            matched_space_name = str(sr.get("name") or "")
+                            break
+                elif cwd_key:
+                    for sr in srows:
+                        if sr.get("user_id") and str(sr["user_id"]) != user_id:
+                            continue
+                        for pcol in ("primary_folder_path", "folder_path"):
+                            pkey = normalize_path_key(str(sr.get(pcol) or ""))
+                            if pkey and (cwd_key == pkey or cwd_key.startswith(pkey + "/")):
+                                matched_space_id = str(sr["id"])
+                                matched_space_name = str(sr.get("name") or "")
+                                break
+                        if matched_space_id:
+                            break
+        except sqlite3.Error:
+            pass
+
+        final_title = compact_one_line(title or session_id, 80)
+        addon_json = json.dumps(
+            {
+                "version": 1,
+                "welcomeMode": "working",
+                "interactionMode": "craft",
+                "permissionMode": perm_mode,
+            },
+            ensure_ascii=False,
+        )
+        candidate_values: dict[str, Any] = {
+            "id": session_id,
+            "cwd": cwd_slash or str(Path.cwd()).replace("\\", "/"),
+            "user_id": user_id,
+            "title": final_title,
+            "custom_title": None,
+            "status": status,
+            "created_at": now_ms,
+            "updated_at": now_ms,
+            "last_activity_at": now_ms,
+            "deleted_at": None,
+            "is_playground": 0 if matched_space_id else 1,
+            "source_mode": "craft",
+            "mode": "craft",
+            "model": model or None,
+            "permission_mode": perm_mode,
+            "use_sandbox_cli": 1,
+            "context_window": 600000,
+            "thought_level": "high",
+            "addon_selection": addon_json,
+            "transport": "local",
+            "unread": 1,
+            "space_id": matched_space_id,
+            "pin_order": 0,
+        }
+        insert_cols = [c for c in candidate_values if c in session_cols]
+        placeholders = ", ".join("?" for _ in insert_cols)
+        cur.execute(
+            f"INSERT OR IGNORE INTO sessions ({', '.join(insert_cols)}) VALUES ({placeholders})",
+            tuple(candidate_values[c] for c in insert_cols),
+        )
+        con.commit()
+        return {
+            "registered": True,
+            "action": "inserted",
+            "session_id": session_id,
+            "title": final_title,
+            "space": matched_space_name or "(Recent / Playground)",
+        }
+    except sqlite3.Error as exc:
+        return {"registered": False, "reason": f"sqlite error: {exc}"}
+    finally:
+        if con is not None:
+            con.close()
+
+
 def run_codebuddy_cli(
     root: Path,
     runner: dict[str, Any],
@@ -1176,6 +1370,10 @@ def run_codebuddy_cli(
     exec_cwd: str | None = None,
     use_default_config_dir: bool = False,
     internet_env: str | None = None,
+    register_desktop: bool = True,
+    desktop_title: str | None = None,
+    desktop_space: str | None = None,
+    mode: str = "read-only",
 ) -> int:
     env = configure_cli_env(
         root,
@@ -1239,6 +1437,34 @@ def run_codebuddy_cli(
     stderr_tail = "\n".join((proc.stderr or "").splitlines()[-15:])
     auth_error = "Authentication required" in (proc.stderr or "") or "Authentication required" in (proc.stdout or "")
 
+    desktop_reg: dict[str, Any] | None = None
+    if register_desktop and not use_default_config_dir and session_id and not auth_error:
+        tpath = find_transcript_path(root, str(session_id), cwd=exec_cwd)
+        inferred_title = desktop_title
+        inferred_model = parsed.get("model")
+        inferred_cwd = exec_cwd
+        if tpath:
+            meta = scan_single_jsonl(tpath)
+            if meta:
+                if not inferred_title and meta.get("title") and meta["title"] != str(session_id):
+                    inferred_title = str(meta["title"])
+                if not inferred_model and meta.get("model"):
+                    inferred_model = str(meta["model"])
+                if not inferred_cwd and meta.get("cwd"):
+                    inferred_cwd = str(meta["cwd"])
+        if not inferred_title:
+            inferred_title = compact_one_line(prompt, 48)
+        desktop_reg = register_desktop_session(
+            root=root,
+            session_id=str(session_id),
+            cwd=inferred_cwd or os.getcwd(),
+            title=inferred_title,
+            model=str(inferred_model) if inferred_model else None,
+            mode=mode,
+            space_query=desktop_space,
+            status="completed" if proc.returncode == 0 else "error",
+        )
+
     result = {
         "returncode": proc.returncode,
         "runner_mode": runner["mode"],
@@ -1246,6 +1472,7 @@ def run_codebuddy_cli(
         "session_id": session_id,
         "is_error": parsed.get("is_error"),
         "usage": parsed.get("usage"),
+        "desktop_registration": desktop_reg,
         "reply": reply_str,
         "stderr_tail": stderr_tail,
     }
@@ -1262,6 +1489,13 @@ def run_codebuddy_cli(
     else:
         if session_id:
             print(f"Session ID : {session_id}")
+        if desktop_reg:
+            if desktop_reg.get("registered"):
+                act = desktop_reg.get("action", "registered")
+                space_hint = f" [{desktop_reg['space']}]" if desktop_reg.get("space") else ""
+                print(f"Desktop    : {act} in workbuddy.db{space_hint} (refresh/reopen WorkBuddy Desktop to view)")
+            else:
+                print(f"Desktop    : skipped ({desktop_reg.get('reason', 'unknown')})")
         if parsed.get("usage"):
             print(f"Usage      : {json.dumps(parsed['usage'], ensure_ascii=False)}")
         if reply_str:
@@ -1368,6 +1602,10 @@ def cmd_send(args: argparse.Namespace) -> int:
         exec_cwd=exec_cwd,
         use_default_config_dir=args.use_codebuddy_home,
         internet_env=args.env,
+        register_desktop=not args.no_desktop_register,
+        desktop_title=args.title,
+        desktop_space=args.space,
+        mode=args.mode,
     )
 
 
@@ -1407,7 +1645,45 @@ def cmd_start(args: argparse.Namespace) -> int:
         exec_cwd=exec_cwd,
         use_default_config_dir=args.use_codebuddy_home,
         internet_env=args.env,
+        register_desktop=(not args.ephemeral and not args.no_desktop_register),
+        desktop_title=args.title,
+        desktop_space=args.space,
+        mode=args.mode,
     )
+
+
+def cmd_register(args: argparse.Namespace) -> int:
+    root = workbuddy_home()
+    session = resolve_session(root, args.target, use_last=args.last, cwd=args.cwd, space=args.space)
+    sid = str(session.get("id") or "")
+    if not sid:
+        raise SystemExit("Resolved session has no valid ID.")
+    title = args.title or str(session.get("display_title") or session.get("title") or sid)
+    cwd = args.cwd or str(session.get("cwd") or "")
+    model = str(session.get("model") or "") or None
+    reg = register_desktop_session(
+        root=root,
+        session_id=sid,
+        cwd=cwd or os.getcwd(),
+        title=title,
+        model=model,
+        mode="full",
+        space_query=args.space,
+        status="completed",
+    )
+    if args.json:
+        print(json.dumps(reg, ensure_ascii=False, indent=2))
+    else:
+        if reg.get("registered"):
+            print(f"Registered session {sid} in workbuddy.db ({reg.get('action')})")
+            print(f"  Title : {reg.get('title')}")
+            if reg.get("space"):
+                print(f"  Space : {reg.get('space')}")
+            print("Refresh or reopen WorkBuddy Desktop to view it in the sidebar.")
+        else:
+            print(f"Failed to register session {sid}: {reg.get('reason')}", file=sys.stderr)
+            return 1
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1482,6 +1758,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--add-dir", action="append", help="Additional directory to grant tool access to.")
     p_send.add_argument("--fork", action="store_true", help="Pass --fork-session to branch without mutating the original session.")
     p_send.add_argument("--force", action="store_true", help="Send even if session appears busy.")
+    p_send.add_argument("--title", help="Optional custom title in WorkBuddy Desktop sidebar (handy with --fork).")
+    p_send.add_argument("--no-desktop-register", action="store_true", help="Skip registering/refreshing the session in WorkBuddy Desktop workbuddy.db.")
     p_send.add_argument("--use-codebuddy-home", action="store_true", help="Clear CODEBUDDY_CONFIG_DIR and use default ~/.codebuddy.")
     p_send.add_argument("--env", choices=["internal", "external", "auto"], default=None, help="Account region (defaults to $CODEBUDDY_INTERNET_ENVIRONMENT or internal for CN).")
     p_send.add_argument("-o", "--output-file", help="Save final reply text to file.")
@@ -1493,6 +1771,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("prompt", nargs="?", help="Prompt text (or '-' to read from stdin).")
     p_start.add_argument("--prompt-file", help="Read prompt from a file.")
     p_start.add_argument("-C", "--cwd", help="Working directory for the new session.")
+    p_start.add_argument("--title", help="Optional sidebar title when registering the new session in WorkBuddy Desktop.")
+    p_start.add_argument("--space", help="Optional WorkBuddy Desktop space name/ID to attach the new session to.")
+    p_start.add_argument("--no-desktop-register", action="store_true", help="Skip registering the new session in WorkBuddy Desktop workbuddy.db.")
     p_start.add_argument(
         "--mode",
         choices=["text-only", "read-only", "edit", "full"],
@@ -1511,6 +1792,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--dry-run", action="store_true", help="Print command without invoking CLI.")
     p_start.add_argument("--json", action="store_true", help="Output JSON.")
     p_start.set_defaults(func=cmd_start)
+
+    p_reg = sub.add_parser("register", help="Register an existing CLI-created JSONL session into WorkBuddy Desktop sidebar (workbuddy.db).")
+    p_reg.add_argument("target", nargs="?", help="Session UUID, UUID prefix, or title.")
+    p_reg.add_argument("--last", action="store_true", help="Target the most recent session.")
+    p_reg.add_argument("--cwd", help="Disambiguate target or override stored cwd.")
+    p_reg.add_argument("--space", help="Optional WorkBuddy Desktop space name/ID to attach the session to.")
+    p_reg.add_argument("--title", help="Custom sidebar title in WorkBuddy Desktop.")
+    p_reg.add_argument("--json", action="store_true", help="Output JSON.")
+    p_reg.set_defaults(func=cmd_register)
 
     return parser
 

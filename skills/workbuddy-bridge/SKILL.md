@@ -59,7 +59,7 @@ The script sets `CODEBUDDY_CONFIG_DIR=$WORKBUDDY_HOME` (and `CODEBUDDY_INTERNET_
    - Before `send`, confirm the resolved session ID, project `cwd`, and that the session is **not busy** (`status != working`). The script automatically runs inside the session's recorded `cwd` (when that directory exists) and refuses to send if `[WORKING]` is detected. Do not pass `--force` while WorkBuddy Desktop is actively executing that session.
    - Pass `--fork` (`--fork-session`) when the user wants to branch from a WorkBuddy session without modifying its original `.jsonl` transcript.
    - For multi-line or complex prompts, write the prompt to a temporary file and pass `--prompt-file <file>` (or pipe via stdin with `-`).
-   - Note that CLI-appended turns write to the `.jsonl` file on disk; WorkBuddy Desktop UI will not live-stream them and may require switching sessions or refreshing to display new turns.
+   - **WorkBuddy Desktop sidebar visibility (default ON)**: `start`, `send`, and `send --fork` automatically register or refresh the session inside `$WORKBUDDY_HOME/workbuddy.db` (`sessions` + `workspaces`, schema-adaptive, WAL-safe) so delegated tasks appear in WorkBuddy Desktop's sidebar (under their matching Space if `cwd` matches one, otherwise at the top of Recent). Pass `--title "<title>"` for a clean sidebar title, `--space "<name>"` to attach to a specific Space, or `--no-desktop-register` to opt out. WorkBuddy Desktop caches its sidebar in memory, so refresh (`Ctrl/Cmd+R`) or reopen the Desktop app if a newly created session does not appear immediately.
 
 ## Standard Commands
 
@@ -117,10 +117,17 @@ python3 "$SCRIPT" send <SESSION_ID> "基于刚才方案给一个备选设计" --
 python3 "$SCRIPT" send <SESSION_ID> "按计划修复单测并验证" --mode edit
 ```
 
-### 5. Start a New Non-Interactive Session
+### 5. Start a New Non-Interactive Session (Desktop-Visible by Default)
 
 ```bash
-python3 "$SCRIPT" start "检查当前仓库的构建配置并给出风险清单" -C /path/to/repo --mode read-only
+python3 "$SCRIPT" start "检查当前仓库的构建配置并给出风险清单" -C /path/to/repo --title "构建配置与风险排查" --mode read-only
+```
+
+### 6. Register an Existing CLI Session in WorkBuddy Desktop Sidebar
+
+```bash
+# Promote any earlier [CLI]-only JSONL session into workbuddy.db so it shows in Desktop
+python3 "$SCRIPT" register <SESSION_ID_OR_PREFIX> --title "任务标题"
 ```
 
 ## Troubleshooting
